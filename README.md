@@ -2,7 +2,7 @@
 
 **Give Skydive a voice.** Hear replies while you keep working on your Mac.
 
-The built-in voice is completely free. No tokens, API keys or subscriptions for speech. You still need [Skydive access](https://learn.chatgpt.com/docs/features/skydive), an Apple silicon Mac with macOS 26 or later and 3 GB of free space.
+The built-in voice is completely free. No tokens, API keys or subscriptions for speech. You still need [Skydive access](https://learn.chatgpt.com/docs/features/skydive), an Apple silicon Mac with macOS 26 or later and 3 GB of free space (for free the voice model).
 
 ## 1. Ask your agent to install it
 
