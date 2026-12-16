@@ -1,18 +1,21 @@
 # Skydive Talk to Me
 
-Escucha a Skydive mientras trabajas en tu Mac. Skydive escribe una frase en una burbuja y [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) la lee en español. La voz se queda cargada y funciona sin conexión. Puedes usar el lector también con el teclado.
+**Give Skydive a voice.** Hear replies while you keep working on your Mac.
 
-## 1. Pídele a tu agente que lo instale
+The built-in voice is completely free. No tokens, API keys or subscriptions for speech. You still need [Skydive access](https://learn.chatgpt.com/docs/features/skydive), an Apple silicon Mac with macOS 26 or later and 3 GB of free space.
 
-Necesitas una Mac con Apple Silicon, macOS 26 y acceso a [Skydive](https://learn.chatgpt.com/docs/features/skydive).
+## 1. Ask your agent to install it
 
 ```text
-Instala https://github.com/Mpayro/skydive-talk-to-me en mi Mac.
-Revisa install.sh, ejecútalo con Kokoro y abre la app.
-Dime cuándo esté lista y muéstrame la instrucción del paso 2.
+Install https://github.com/Mpayro/skydive-talk-to-me on my Mac.
+Review and run install.sh, then open Skydive Talk to Me.
+Show me where to copy the Skydive instructions. Keep my current settings.
 ```
 
-Si tu agente no puede usar Terminal, ejecuta tú estos comandos. Si macOS solicita las herramientas de desarrollo de Apple, completa la instalación y vuelve a intentarlo.
+<details>
+<summary>Install it yourself if your agent can't use Terminal</summary>
+
+If macOS asks for Apple’s Command Line Tools, finish installing them and retry.
 
 ```sh
 git clone https://github.com/Mpayro/skydive-talk-to-me.git &&
@@ -21,37 +24,41 @@ cd skydive-talk-to-me &&
 open "$HOME/Applications/Skydive Talk to Me.app"
 ```
 
-El instalador compila la app y descarga Python, Kokoro y una voz. Reserva 3 GB libres. Cuando veas **Listo** en el menú de la burbuja, sigue con el paso 2. Tras reiniciar la Mac, abre **Skydive Talk to Me** de nuevo.
+The installer builds the app and downloads the speech engine and voices. After restarting your Mac, reopen the app from your user Applications folder.
 
-## 2. Añade esta instrucción una sola vez
+</details>
 
-En ChatGPT para Mac, abre **Configuración → Integraciones → Skydive → Instrucciones personalizadas**. Añade el bloque al final, conserva tus otras instrucciones y guarda.
+## 2. Connect Skydive once
 
-```text
-En cada respuesta, usa la burbuja de voz. Mueve el puntero a un espacio libre de la pantalla actual. Pulsa Control + Opción + Mayúsculas + Comando con K para blanco o B para negro. Elige por contraste. Con las mismas cuatro teclas y N puedes cambiar de pantalla. Puedes arrastrar la burbuja desde el borde.
+Click the speech bubble in the Mac menu bar. When it says **Ready**, choose **Copy Skydive Instructions**. You can also [copy the text here](src/instructions.txt).
 
-Solo si ves el cursor en la burbuja, escribe una frase breve y pulsa Enter una vez. Repite la apertura para cada frase. Al final usa las cuatro teclas con J para cerrar cuando termine el audio, salvo si te pido dejarla visible. Si falta el campo o pierde el foco, responde en pantalla y no escribas en otra app. Omite claves y datos privados.
-```
+In ChatGPT for Mac, open **Settings → Integrations → Skydive → Custom instructions → Edit**. Paste at the end, keep your existing instructions and save.
 
-Pídele **“Di Aquí estoy y deja la burbuja visible”**. Para cerrarla, pasa el puntero sobre ella y pulsa **×**.
+Ask Skydive to **“Say hello and leave the bubble open.”** Hover over the bubble and click **×** to hide it.
 
-La app lee solo las frases que recibe en su campo. Skydive debe ejecutar los atajos en cada respuesta. Este proyecto independiente no captura la pantalla ni accede a las conversaciones de ChatGPT.
+## Choose your voice
+
+Open **Voice** in the menu bar bubble. Pick Heart or Michael for English, Dora or Alex for Spanish. Heart is the default. Your Mac remembers your choice. Ask Skydive to reply in the matching language.
+
+We recommend [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M), included in the setup. After installation, speech works offline. Skydive types each sentence into the bubble using shortcuts. This independent app doesn’t capture your screen or read chat history.
 
 <details>
-<summary>ElevenLabs opcional</summary>
+<summary>Use ElevenLabs or another voice engine</summary>
 
-La burbuja siempre usa Kokoro. Para leer una frase con la [API de ElevenLabs](https://elevenlabs.io/docs/api-reference/text-to-speech/convert), detén Skydive y ejecuta personalmente este comando en una terminal privada desde el repositorio.
+**ElevenLabs** is an optional, separate one-sentence reader. Stop Skydive and run this yourself in a private terminal from the repository folder.
 
 ```sh
 /usr/bin/python3 -IB src/elevenlabs.py
 ```
 
-Pulsa Enter para probar “Aquí estoy” o escribe otra frase. Confirma y escribe tu clave en el campo oculto. La petición envía esa frase a ElevenLabs y puede consumir créditos. El script reproduce el audio, elimina el archivo temporal y termina sin guardar la clave.
+Enter a sentence, confirm and type your API key at the hidden prompt. The script sends that sentence to [ElevenLabs](https://elevenlabs.io/docs/api-reference/text-to-speech/convert), plays the audio and exits. It doesn’t save your key. External providers may charge for speech.
+
+**Other voice engines** need an adapter. To use one with the bubble, replace `src/voice.py` in your own copy before building. The app passes the data folder and voice ID as arguments. Read one UTF-8 sentence per line from stdin. Flush `READY` after setup, `START` before playback and `DONE` after playback, or `ERROR` on failure, each on its own line. Exit on EOF. Get consent before sending text off the Mac.
 
 </details>
 
 <details>
-<summary>Pruebas y desinstalación</summary>
+<summary>Tests and removal</summary>
 
 ```sh
 /usr/bin/python3 -B -m unittest discover -s tests
@@ -59,6 +66,6 @@ d=$(mktemp -d) && swiftc -parse-as-library src/Position.swift tests/PositionTest
 "$d/test"
 ```
 
-Para desinstalar, sal desde el menú de la burbuja. Mueve a la papelera la app de tu carpeta Aplicaciones y la carpeta `~/Library/Application Support/Skydive Talk to Me`. Quita el bloque de voz de las instrucciones.
+Quit the app from the menu bar. Move `~/Applications/Skydive Talk to Me.app` and `~/Library/Application Support/Skydive Talk to Me` to Trash. Remove only the voice instructions you added to Skydive.
 
 </details>

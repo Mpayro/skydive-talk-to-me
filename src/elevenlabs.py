@@ -16,9 +16,9 @@ LIMIT = 8 * 1024 * 1024
 
 def synthesize(text, key):
     if not text.strip() or len(text) > 350 or not text.isprintable():
-        raise ValueError("Usa una frase de hasta 350 caracteres.")
+        raise ValueError("Enter a sentence of up to 350 characters.")
     if not key or not key.isascii() or not key.isprintable() or " " in key:
-        raise ValueError("Clave vacía o inválida.")
+        raise ValueError("Missing or invalid key.")
     body = json.dumps({"text": text, "model_id": "eleven_multilingual_v2"})
     connection = http.client.HTTPSConnection(HOST, timeout=30)
     try:
@@ -27,14 +27,14 @@ def synthesize(text, key):
         })
         response = connection.getresponse()
         if response.status != 200:
-            raise ValueError(f"ElevenLabs respondió con HTTP {response.status}.")
+            raise ValueError(f"ElevenLabs returned HTTP {response.status}.")
         size = response.length
         audio = response.read(LIMIT + 1)
         mime = response.getheader("Content-Type", "").partition(";")[0].strip().lower()
         if (mime != "audio/mpeg" or len(audio) > LIMIT or len(audio) < 4
                 or (size is not None and size != len(audio))
                 or not (audio.startswith(b"ID3") or (audio[0] == 255 and audio[1] & 224 == 224))):
-            raise ValueError("Audio inválido o incompleto.")
+            raise ValueError("Invalid or incomplete audio.")
         return audio
     finally:
         connection.close()
@@ -42,14 +42,14 @@ def synthesize(text, key):
 
 def main():
     if not all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr)):
-        sys.exit("Usa una terminal interactiva.")
-    text = input("Frase para ElevenLabs [Aquí estoy]: ").strip() or "Aquí estoy"
-    print(f"Se enviará a ElevenLabs y puede consumir créditos: {text!r}")
-    if input("Escribe sí para enviar una vez: ").strip().lower() != "sí":
+        sys.exit("Use an interactive terminal.")
+    text = input("Sentence for ElevenLabs [Here I am]: ").strip() or "Here I am"
+    print(f"Sending this to ElevenLabs may use credits: {text!r}")
+    if input("Type yes to send once: ").strip().lower() != "yes":
         return
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
-        audio = synthesize(text, getpass.getpass("Clave de ElevenLabs (oculta): "))
+        audio = synthesize(text, getpass.getpass("ElevenLabs API key (hidden): "))
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "voice.mp3"
         path.write_bytes(audio)
@@ -60,8 +60,8 @@ if __name__ == "__main__":
     try:
         main()
     except (KeyboardInterrupt, EOFError, getpass.GetPassWarning):
-        sys.exit("Cancelado.")
+        sys.exit("Canceled.")
     except ValueError as error:
         sys.exit(str(error))
     except (OSError, http.client.HTTPException, subprocess.SubprocessError):
-        sys.exit("Falló la conexión o la reproducción. Comprueba el consumo antes de repetir.")
+        sys.exit("Connection or playback failed. Check usage before retrying.")

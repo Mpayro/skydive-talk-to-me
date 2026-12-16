@@ -23,6 +23,6 @@ import CoreGraphics
         }
       }
     }
-    print("OK · 108 posiciones en las tres pantallas, incluidos bordes y esquinas")
+    print("OK · 108 positions across three displays, including edges and corners")
   }
 }

@@ -95,31 +95,77 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   let panel = SpeakerPanel(
     contentRect: NSRect(x: 0, y: 0, width: 392, height: 70),
     styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-  // La burbuja nunca toma el teclado. Solo el editor transparente puede hacerlo.
+  // Only the transparent editor can take keyboard focus.
   let editorPanel = SpeakerPanel(
     contentRect: NSRect(x: 0, y: 0, width: 314, height: 24),
     styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
   var engine: Process?
+  var generation = 0
   var input: FileHandle?
   var ready = false
   var pending = 0
+  let voices = [("af_heart", "Heart · English"), ("am_michael", "Michael · English"),
+                ("ef_dora", "Dora · Español"), ("em_alex", "Alex · Español")]
+  let voiceMenu = NSMenu()
+  var voiceID = "af_heart"
+
+  func configureVoices() {
+    voiceMenu.autoenablesItems = false
+    if let saved = UserDefaults.standard.string(forKey: "voice"),
+       voices.contains(where: { $0.0 == saved }) { voiceID = saved }
+    for (id, title) in voices {
+      let option = voiceMenu.addItem(withTitle: title, action: #selector(selectVoice(_:)), keyEquivalent: "")
+      option.target = self
+      option.representedObject = id
+    }
+    refreshVoices()
+  }
+
+  func refreshVoices() {
+    for option in voiceMenu.items {
+      option.isEnabled = pending == 0 && (ready || engine?.isRunning != true)
+      option.state = option.representedObject as? String == voiceID ? .on : .off
+    }
+  }
+
+  @objc func selectVoice(_ option: NSMenuItem) {
+    guard pending == 0, let id = option.representedObject as? String,
+          voices.contains(where: { $0.0 == id }), id != voiceID || !ready else { return }
+    ready = false
+    voiceID = id
+    // EOF lets the idle worker remove its temporary files before exiting.
+    try? input?.close()
+    launch()
+  }
+
+  @objc func copyInstructions() {
+    guard let file = Bundle.main.url(forResource: "instructions", withExtension: "txt"),
+          let text = try? String(contentsOf: file, encoding: .utf8) else { return }
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(text, forType: .string)
+  }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     signal(SIGPIPE, SIG_IGN)
     setupPanel()
     item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     item.button?.image = NSImage(
-      systemSymbolName: "bubble.left", accessibilityDescription: "Lector")
+      systemSymbolName: "bubble.left", accessibilityDescription: "Voice bubble")
     let menu = NSMenu()
     status.isEnabled = false
     menu.addItem(status)
+    configureVoices()
+    let selector = menu.addItem(withTitle: "Voice", action: nil, keyEquivalent: "")
+    selector.submenu = voiceMenu
+    let copy = menu.addItem(withTitle: "Copy Skydive Instructions", action: #selector(copyInstructions), keyEquivalent: "")
+    copy.target = self
     menu.addItem(.separator())
     for (title, action) in [
-      ("Burbuja blanca    ⌃⌥⇧⌘K", #selector(showWhite)),
-      ("Burbuja negra    ⌃⌥⇧⌘B", #selector(showBlack)),
-      ("Siguiente pantalla    ⌃⌥⇧⌘N", #selector(nextScreen)),
-      ("Cerrar al terminar    ⌃⌥⇧⌘J", #selector(closeAfterSpeech)),
-      ("Salir de Skydive Talk to Me", #selector(quit)),
+      ("White bubble    ⌃⌥⇧⌘K", #selector(showWhite)),
+      ("Black bubble    ⌃⌥⇧⌘B", #selector(showBlack)),
+      ("Next display    ⌃⌥⇧⌘N", #selector(nextScreen)),
+      ("Hide after speech    ⌃⌥⇧⌘J", #selector(closeAfterSpeech)),
+      ("Quit Skydive Talk to Me", #selector(quit)),
     ] {
       let entry = NSMenuItem(title: title, action: action, keyEquivalent: "")
       entry.target = self
@@ -163,15 +209,14 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         UInt32(kEventHotKeyExclusive), &key)
       guard result == noErr, installed == noErr, let key = key else {
         let alert = NSAlert()
-        alert.messageText = "No se pudo registrar ⌃⌥⇧⌘" + shortcut.1
-        alert.informativeText = "Comprueba si otra app ya usa esta combinación."
+        alert.messageText = "Could not register ⌃⌥⇧⌘" + shortcut.1
+        alert.informativeText = "Check whether another app uses this shortcut."
         alert.runModal()
         quit()
         return
       }
       keys.append(key)
     }
-    update("Cargando…")
     launch()
   }
 
@@ -198,11 +243,11 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     last.maximumNumberOfLines = 0
     last.isSelectable = false
     last.lineBreakMode = .byWordWrapping
-    last.setAccessibilityLabel("Última frase")
+    last.setAccessibilityLabel("Last sentence")
     surface.addSubview(last)
     divider.boxType = .separator
     surface.addSubview(divider)
-    field.setAccessibilityLabel("Frase para leer")
+    field.setAccessibilityLabel("Text to speak")
     field.font = system
     field.textColor = .black
     field.isBordered = false
@@ -230,8 +275,8 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     editorPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
     editorPanel.contentView?.addSubview(field)
     surface.cross.isBordered = false
-    surface.cross.setAccessibilityLabel("Cerrar burbuja")
-    surface.cross.toolTip = "Cerrar"
+    surface.cross.setAccessibilityLabel("Close bubble")
+    surface.cross.toolTip = "Close"
     surface.cross.isHidden = true
     surface.cross.target = self
     surface.cross.action = #selector(hideBubble)
@@ -351,7 +396,7 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   @objc func showField() {
     hiddenByUser = false
     closeWhenDone = false
-    // Cada invocación vuelve a localizar el cursor, aun con el campo ya abierto.
+    // Check the pointer again even when the editor is already open.
     let pointer = NSEvent.mouseLocation
     let screens = NSScreen.screens
     let destination =
@@ -384,7 +429,7 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
       hideBubble()
       return
     }
-    // El mismo panel sigue visible. Solo cambiamos el contenido al confirmar.
+    // Keep the same panel visible when releasing focus.
     arrange()
   }
   func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
@@ -405,15 +450,15 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     }).joined(separator: " ")
     guard !phrase.isEmpty else { return }
     guard phrase.count <= 350 else {
-      update("Divide la frase")
+      update("Split the sentence")
       return
     }
     guard ready, let input = input, engine?.isRunning == true else {
-      update(engine?.isRunning == true ? "Cargando…" : "Reabre Skydive Talk to Me")
+      update(engine?.isRunning == true ? "Loading voice…" : "Reopen Skydive Talk to Me")
       return
     }
     guard pending < 8 else {
-      update("Espera a que termine una frase")
+      update("Wait for the queue to clear")
       return
     }
     do {
@@ -421,31 +466,34 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
       queue.append(phrase)
       if pending == 0 { last.stringValue = phrase }
       pending += 1
-      update("Preparando…")
+      update("Preparing…")
       dismiss()
-    } catch { update("No se pudo enviar") }
+    } catch { update("Could not send text") }
   }
 
   func update(_ value: String) {
+    refreshVoices()
     status.title = value
     item.button?.toolTip = status.title
     item.button?.image = NSImage(
       systemSymbolName: pending > 0 ? "bubble.left.fill" : "bubble.left",
-      accessibilityDescription: "Lector")
+      accessibilityDescription: "Voice bubble")
   }
 
   func launch() {
     guard let bridge = Bundle.main.url(forResource: "voice", withExtension: "py") else {
-      update("Falta el motor")
+      update("Speech engine missing")
       return
     }
+    generation += 1
+    let session = generation
     let p = Process()
     let stdin = Pipe()
     let stdout = Pipe()
     let support = FileManager.default.homeDirectoryForCurrentUser
       .appendingPathComponent("Library/Application Support/Skydive Talk to Me")
     p.executableURL = support.appendingPathComponent(".venv/bin/python")
-    p.arguments = ["-I", "-B", "-u", bridge.path, support.path]
+    p.arguments = ["-I", "-B", "-u", bridge.path, support.path, voiceID]
     p.standardInput = stdin
     p.standardOutput = stdout
     p.standardError = FileHandle.nullDevice
@@ -458,15 +506,16 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     input = stdin.fileHandleForWriting
     p.terminationHandler = { _ in
       DispatchQueue.main.async { [weak self] in
+        guard self?.generation == session else { return }
         self?.ready = false
         self?.pending = 0
         self?.queue.removeAll()
         if self?.closeWhenDone == true { self?.hideBubble() }
-        self?.update("Motor detenido. Revisa la instalación.")
+        self?.update("Speech engine stopped. Check the installation.")
       }
     }
-    do { try p.run() } catch {
-      update("No se pudo iniciar Kokoro")
+    do { try p.run(); update("Loading voice…") } catch {
+      update("Could not start the speech engine")
       return
     }
     DispatchQueue.global(qos: .userInitiated).async {
@@ -479,7 +528,10 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         while let end = buffer.firstIndex(of: 10) {
           let line = String(decoding: buffer[..<end], as: UTF8.self)
           buffer.removeSubrange(...end)
-          DispatchQueue.main.async { [weak self] in self?.receive(line) }
+          DispatchQueue.main.async { [weak self] in
+            guard self?.generation == session else { return }
+            self?.receive(line)
+          }
         }
       }
     }
@@ -487,21 +539,22 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   func receive(_ line: String) {
     if line == "READY" {
       ready = true
-      update("Listo")
+      UserDefaults.standard.set(voiceID, forKey: "voice")
+      update("Ready")
     } else if line == "START" {
       if !hiddenByUser, let current = queue.first, current != last.stringValue {
         last.stringValue = current
         arrange()
       }
-      update("Leyendo…")
+      update("Speaking…")
     } else if line == "DONE" {
       if !queue.isEmpty { queue.removeFirst() }
       pending = max(0, pending - 1)
-      update(pending == 0 ? "Listo" : "Preparando…")
+      update(pending == 0 ? "Ready" : "Preparing…")
     } else if line == "ERROR" {
       if !queue.isEmpty { queue.removeFirst() }
       pending = max(0, pending - 1)
-      update("Prueba una frase más corta")
+      update("Try a shorter sentence")
     }
     if closeWhenDone && pending == 0 { hideBubble() }
   }
@@ -513,7 +566,7 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   func applicationWillTerminate(_ notification: Notification) {
     for key in keys { UnregisterEventHotKey(key) }
     try? input?.close()
-    if engine?.isRunning == true { engine?.terminate() }
+    if pending > 0 && engine?.isRunning == true { engine?.terminate() }
   }
   @objc func quit() { NSApp.terminate(nil) }
 }
