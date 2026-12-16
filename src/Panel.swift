@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Carbon.HIToolbox
 
 final class SpeakerPanel: NSPanel {
@@ -79,7 +80,7 @@ final class Bubble: NSView {
   }
 }
 
-final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
+final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate, AVAudioPlayerDelegate, NSWindowDelegate {
   var keys = [EventHotKeyRef]()
   var black = false
   var closeWhenDone = false
@@ -103,11 +104,113 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   var generation = 0
   var input: FileHandle?
   var ready = false
-  var pending = 0
-  let voices = [("af_heart", "Heart · English"), ("am_michael", "Michael · English"),
+  let cloud = Eleven()
+  let background = Background()
+  var cloudKey: String?
+  var player: AVAudioPlayer?
+  var ticket = 0
+  var localTicket: Int?
+  var muted = false
+  var configuring = false
+  var mode = Mode(rawValue: UserDefaults.standard.integer(forKey: "mode")) ?? .always
+  let modeMenu = NSMenu()
+  let remoteItem = NSMenuItem()
+  let backgroundItem = NSMenuItem()
+  let muteItem = NSMenuItem()
+
+  func controls(_ menu: NSMenu) {
+    let modes = menu.addItem(withTitle: "When to speak", action: nil, keyEquivalent: "")
+    modes.submenu = modeMenu
+    for level in Mode.allCases {
+      let option = modeMenu.addItem(withTitle: level.title, action: #selector(changeMode(_:)), keyEquivalent: "")
+      option.tag = level.rawValue
+      option.target = self
+      option.state = level == mode ? .on : .off
+    }
+    for (entry, title, action) in [
+      (remoteItem, "Use ElevenLabs…", #selector(toggleCloud)),
+      (backgroundItem, "Allow local background input", #selector(toggleBackground)),
+      (muteItem, "Mute    ⌃⌥⇧⌘M", #selector(toggleMute)),
+      (NSMenuItem(), "Stop now    ⌃⌥⇧⌘X", #selector(stopNow))
+    ] {
+      entry.title = title
+      entry.action = action
+      entry.target = self
+      menu.addItem(entry)
+    }
+  }
+
+  @objc func changeMode(_ sender: NSMenuItem) {
+    guard let selected = Mode(rawValue: sender.tag), selected != mode else { return }
+    stopNow()
+    mode = selected
+    UserDefaults.standard.set(sender.tag, forKey: "mode")
+    for entry in modeMenu.items { entry.state = entry === sender ? .on : .off }
+  }
+
+  @objc func toggleCloud() {
+    guard !configuring else { return }
+    stopNow()
+    if cloudKey != nil {
+      cloudKey = nil
+    } else {
+      configuring = true
+      defer { configuring = false }
+      guard let key = Eleven.askForKey() else { return }
+      background.stop()
+      backgroundItem.state = .off
+      cloudKey = key
+    }
+    remoteItem.state = cloudKey == nil ? .off : .on
+    remoteItem.title = cloudKey == nil ? "Use ElevenLabs…" : "Disconnect ElevenLabs"
+    update(idleStatus)
+  }
+
+  @objc func toggleBackground() {
+    if backgroundItem.state == .on {
+      background.stop()
+      backgroundItem.state = .off
+      stopNow()
+      return
+    }
+    guard cloudKey == nil && !configuring else { update("Disconnect ElevenLabs first"); return }
+    do {
+      try background.start { [weak self] text in
+        guard let self, self.backgroundItem.state == .on, self.cloudKey == nil,
+              !self.configuring, !self.muted, !self.editing else { return }
+        if self.enqueue(text) { self.closeWhenDone = true }
+      }
+      backgroundItem.state = .on
+    } catch { update("Background input unavailable") }
+  }
+
+  var idleStatus: String {
+    if muted { return "Muted" }
+    if cloudKey != nil { return "ElevenLabs connected" }
+    return ready ? "Ready" : "Local voice unavailable"
+  }
+
+  @objc func toggleMute() {
+    muted.toggle()
+    muteItem.title = muted ? "Unmute    ⌃⌥⇧⌘M" : "Mute    ⌃⌥⇧⌘M"
+    stopNow()
+  }
+
+  @objc func stopNow() {
+    ticket &+= 1
+    player?.stop()
+    player = nil
+    cloud.cancel()
+    queue.removeAll()
+    hideBubble()
+    update(idleStatus)
+  }
+
+  var pending: Int { queue.count }
+  let voices = [("auto", "Automatic · English / Español"), ("af_heart", "Heart · English"), ("am_michael", "Michael · English"),
                 ("ef_dora", "Dora · Español"), ("em_alex", "Alex · Español")]
   let voiceMenu = NSMenu()
-  var voiceID = "af_heart"
+  var voiceID = "auto"
 
   func configureVoices() {
     voiceMenu.autoenablesItems = false
@@ -123,7 +226,7 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
   func refreshVoices() {
     for option in voiceMenu.items {
-      option.isEnabled = pending == 0 && (ready || engine?.isRunning != true)
+      option.isEnabled = pending == 0 && cloudKey == nil
       option.state = option.representedObject as? String == voiceID ? .on : .off
     }
   }
@@ -131,11 +234,10 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   @objc func selectVoice(_ option: NSMenuItem) {
     guard pending == 0, let id = option.representedObject as? String,
           voices.contains(where: { $0.0 == id }), id != voiceID || !ready else { return }
-    ready = false
     voiceID = id
-    // EOF lets the idle worker remove its temporary files before exiting.
-    try? input?.close()
-    launch()
+    UserDefaults.standard.set(id, forKey: "voice")
+    refreshVoices()
+    if engine?.isRunning != true { launch() }
   }
 
   @objc func copyInstructions() {
@@ -149,11 +251,12 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     signal(SIGPIPE, SIG_IGN)
     setupPanel()
     item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    item.button?.image = NSImage(
+    item?.button?.image = NSImage(
       systemSymbolName: "bubble.left", accessibilityDescription: "Voice bubble")
     let menu = NSMenu()
     status.isEnabled = false
     menu.addItem(status)
+    controls(menu)
     configureVoices()
     let selector = menu.addItem(withTitle: "Voice", action: nil, keyEquivalent: "")
     selector.submenu = voiceMenu
@@ -183,7 +286,7 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
           GetEventParameter(
             e, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
             MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr,
-          id.signature == 0x4B4F_4B4F && (1...4).contains(id.id)
+          id.signature == 0x4B4F_4B4F && (1...6).contains(id.id)
         else { return OSStatus(eventNotHandledErr) }
         let action = id.id
         DispatchQueue.main.async {
@@ -194,13 +297,16 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             app.showField()
           case 2: app.closeAfterSpeech()
           case 4: app.nextScreen()
+          case 5: app.stopNow()
+          case 6: app.toggleMute()
           default: break
           }
         }
         return noErr
       }, 1, &event, nil, nil)
     let modifiers = UInt32(cmdKey | controlKey | optionKey | shiftKey)
-    let shortcuts = [(kVK_ANSI_K, "K"), (kVK_ANSI_J, "J"), (kVK_ANSI_B, "B"), (kVK_ANSI_N, "N")]
+    let shortcuts = [(kVK_ANSI_K, "K"), (kVK_ANSI_J, "J"), (kVK_ANSI_B, "B"), (kVK_ANSI_N, "N"),
+                     (kVK_ANSI_X, "X"), (kVK_ANSI_M, "M")]
     for (index, shortcut) in shortcuts.enumerated() {
       var key: EventHotKeyRef?
       let result = RegisterEventHotKey(
@@ -208,6 +314,7 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         EventHotKeyID(signature: 0x4B4F_4B4F, id: UInt32(index + 1)), GetApplicationEventTarget(),
         UInt32(kEventHotKeyExclusive), &key)
       guard result == noErr, installed == noErr, let key = key else {
+        if index >= 4 { continue } // Stop and mute remain available in the menu.
         let alert = NSAlert()
         alert.messageText = "Could not register ⌃⌥⇧⌘" + shortcut.1
         alert.informativeText = "Check whether another app uses this shortcut."
@@ -279,8 +386,9 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     surface.cross.toolTip = "Close"
     surface.cross.isHidden = true
     surface.cross.target = self
-    surface.cross.action = #selector(hideBubble)
+    surface.cross.action = #selector(stopNow)
     surface.addSubview(surface.cross)
+    editorPanel.delegate = self
     editorPanel.initialFirstResponder = field
   }
 
@@ -393,7 +501,12 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
       hideBubble()
     }
   }
+  func windowDidResignKey(_ notification: Notification) {
+    if editing && !editorPanel.isKeyWindow { dismiss() }
+  }
+
   @objc func showField() {
+    guard !muted, !configuring, !editing, ready || cloudKey != nil else { return }
     hiddenByUser = false
     closeWhenDone = false
     // Check the pointer again even when the editor is already open.
@@ -402,7 +515,6 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     let destination =
       BubblePosition.screen(at: pointer, frames: screens.map { $0.frame }).map { screens[$0] }
       ?? NSScreen.main
-    let alreadyEditing = editing
     editing = true
     palette()
     arrange(on: destination, at: pointer)
@@ -412,7 +524,11 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     editorPanel.makeKeyAndOrderFront(nil)
     (panel.contentView as? Bubble)?.resetHover()
     editorPanel.makeFirstResponder(field)
-    if !alreadyEditing { field.selectText(nil) }
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.editing else { return }
+      if !self.editorPanel.isKeyWindow || self.field.currentEditor() == nil { self.dismiss() }
+    }
+    field.selectText(nil)
     if let editor = field.currentEditor() as? NSTextView {
       editor.insertionPointColor = black ? .white : .black
       editor.isAutomaticTextReplacementEnabled = false
@@ -444,39 +560,90 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     return false
   }
   @objc func speak() {
-    guard editing else { return }
-    let phrase = (field.currentEditor()?.string ?? field.stringValue).split(whereSeparator: {
-      $0.isWhitespace
-    }).joined(separator: " ")
-    guard !phrase.isEmpty else { return }
-    guard phrase.count <= 350 else {
-      update("Split the sentence")
+    guard editing, editorPanel.isKeyWindow, let editor = field.currentEditor(),
+          editorPanel.firstResponder === editor else { return }
+    let raw = editor.string
+    let accepted = enqueue(raw)
+    if accepted, queue.count == 1, let first = queue.first { last.stringValue = first }
+    dismiss()
+
+  }
+
+  @discardableResult
+  func enqueue(_ raw: String) -> Bool {
+    guard !muted, !configuring, let text = mode.sentence(raw) else { return false }
+    guard text.unicodeScalars.count <= 350 else { update("Split the sentence"); return false }
+    guard ready || cloudKey != nil else { update("Local voice not ready"); return false }
+    guard queue.count < 8 else { update("Wait for the queue to clear"); return false }
+    queue.append(text)
+    if queue.count == 1 { pump() }
+    return !queue.isEmpty
+  }
+
+  func pump() {
+    guard let text = queue.first else {
+      if closeWhenDone && !editing { hideBubble() }
+      update(idleStatus)
       return
     }
-    guard ready, let input = input, engine?.isRunning == true else {
-      update(engine?.isRunning == true ? "Loading voice…" : "Reopen Skydive Talk to Me")
-      return
+    update("Preparing…")
+    let current = ticket
+    if let key = cloudKey {
+      cloud.request(text, key: key) { [weak self] audio in
+        guard let self, self.ticket == current else { return }
+        self.play(audio)
+      }
+    } else {
+      // A canceled local render may still be finishing. Drain it before the next request.
+      guard localTicket == nil else { return }
+      guard ready, let input, engine?.isRunning == true else { failSpeech(); return }
+      do {
+        let payload = ["voice": localVoice(voiceID, text: text), "text": text]
+        var data = try JSONSerialization.data(withJSONObject: payload)
+        data.append(10)
+        try input.write(contentsOf: data)
+        localTicket = current
+      } catch { failSpeech() }
     }
-    guard pending < 8 else {
-      update("Wait for the queue to clear")
-      return
+  }
+
+  func play(_ data: Data?) {
+    guard let text = queue.first, !muted else { return }
+    guard let data, let audio = try? AVAudioPlayer(data: data) else { failSpeech(); return }
+    audio.delegate = self
+    player = audio
+    guard audio.play() else { failSpeech(); return }
+    if !hiddenByUser && panel.isVisible {
+      last.stringValue = text
+      arrange()
     }
-    do {
-      try input.write(contentsOf: Data((phrase + "\n").utf8))
-      queue.append(phrase)
-      if pending == 0 { last.stringValue = phrase }
-      pending += 1
-      update("Preparing…")
-      dismiss()
-    } catch { update("Could not send text") }
+    update("Speaking…")
+  }
+
+  func failSpeech() {
+    stopNow()
+    update(cloudKey == nil ? "Speech failed. Check voice and audio output." : "ElevenLabs failed. Check access and credits.")
+  }
+
+  func audioPlayerDidFinishPlaying(_ audio: AVAudioPlayer, successfully ok: Bool) {
+    guard player === audio else { return }
+    guard ok else { failSpeech(); return }
+    player = nil
+    queue.removeFirst()
+    pump()
+  }
+
+  func audioPlayerDecodeErrorDidOccur(_ audio: AVAudioPlayer, error: Error?) {
+    if player === audio { failSpeech() }
   }
 
   func update(_ value: String) {
     refreshVoices()
-    status.title = value
-    item.button?.toolTip = status.title
-    item.button?.image = NSImage(
-      systemSymbolName: pending > 0 ? "bubble.left.fill" : "bubble.left",
+    item?.button?.title = cloudKey == nil ? "" : " ElevenLabs"
+    status.title = muted ? "Muted" : value
+    item?.button?.toolTip = status.title
+    item?.button?.image = NSImage(
+      systemSymbolName: muted ? "speaker.slash" : (pending > 0 ? "bubble.left.fill" : "bubble.left"),
       accessibilityDescription: "Voice bubble")
   }
 
@@ -493,12 +660,12 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     let support = FileManager.default.homeDirectoryForCurrentUser
       .appendingPathComponent("Library/Application Support/Skydive Talk to Me")
     p.executableURL = support.appendingPathComponent(".venv/bin/python")
-    p.arguments = ["-I", "-B", "-u", bridge.path, support.path, voiceID]
+    p.arguments = ["-I", "-B", "-u", bridge.path, support.path, "--worker"]
     p.standardInput = stdin
     p.standardOutput = stdout
     p.standardError = FileHandle.nullDevice
     p.environment = [
-      "HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin",
+      "HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin",
       "LANG": "en_US.UTF-8", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
       "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1", "HF_HUB_DISABLE_TELEMETRY": "1",
     ]
@@ -508,10 +675,11 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
       DispatchQueue.main.async { [weak self] in
         guard self?.generation == session else { return }
         self?.ready = false
-        self?.pending = 0
-        self?.queue.removeAll()
-        if self?.closeWhenDone == true { self?.hideBubble() }
-        self?.update("Speech engine stopped. Check the installation.")
+        self?.localTicket = nil
+        if self?.cloudKey == nil {
+          self?.stopNow()
+          self?.update("Speech engine stopped. Select a voice to retry.")
+        }
       }
     }
     do { try p.run(); update("Loading voice…") } catch {
@@ -525,6 +693,7 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         let block = pipe.availableData
         if block.isEmpty { break }
         buffer.append(block)
+        if buffer.count > 32 * 1024 * 1024 { p.terminate(); return }
         while let end = buffer.firstIndex(of: 10) {
           let line = String(decoding: buffer[..<end], as: UTF8.self)
           buffer.removeSubrange(...end)
@@ -539,24 +708,18 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   func receive(_ line: String) {
     if line == "READY" {
       ready = true
-      UserDefaults.standard.set(voiceID, forKey: "voice")
-      update("Ready")
-    } else if line == "START" {
-      if !hiddenByUser, let current = queue.first, current != last.stringValue {
-        last.stringValue = current
-        arrange()
-      }
-      update("Speaking…")
-    } else if line == "DONE" {
-      if !queue.isEmpty { queue.removeFirst() }
-      pending = max(0, pending - 1)
-      update(pending == 0 ? "Ready" : "Preparing…")
-    } else if line == "ERROR" {
-      if !queue.isEmpty { queue.removeFirst() }
-      pending = max(0, pending - 1)
-      update("Try a shorter sentence")
+      if cloudKey == nil { update(idleStatus) }
+      return
     }
-    if closeWhenDone && pending == 0 { hideBubble() }
+    guard let sent = localTicket else { return }
+    localTicket = nil
+    guard cloudKey == nil else { return }
+    if sent != ticket {
+      if !queue.isEmpty { pump() }
+      return
+    }
+    guard line.hasPrefix("AUDIO ") else { failSpeech(); return }
+    play(Data(base64Encoded: String(line.dropFirst(6))))
   }
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
   {
@@ -565,12 +728,15 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   }
   func applicationWillTerminate(_ notification: Notification) {
     for key in keys { UnregisterEventHotKey(key) }
+    background.stop()
+    stopNow()
+    cloudKey = nil
     try? input?.close()
-    if pending > 0 && engine?.isRunning == true { engine?.terminate() }
   }
   @objc func quit() { NSApp.terminate(nil) }
 }
 
+#if !TESTING
 @main enum TalkToMeApp {
   static func main() {
     let app = NSApplication.shared
@@ -580,3 +746,4 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     withExtendedLifetime(reader) { app.run() }
   }
 }
+#endif

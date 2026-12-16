@@ -13,34 +13,52 @@ from src import elevenlabs, voice
 
 
 class LocalTests(unittest.TestCase):
-    def test_order_and_recovery(self):
-        audio = []
+    def test_json_protocol_and_recovery(self):
+        render = Mock(return_value=b"RIFFtest")
         states = io.StringIO()
-        lines = [b"One", b"\xff", b" ", b"x" * 351, b"Two"]
+        requests = [b'{"voice":"af_heart","text":"One"}', b"\xff", b"[]",
+                    b'{"voice":"missing","text":"Two"}',
+                    b'{"voice":"ef_dora","text":"Three"}']
         with contextlib.redirect_stdout(states):
-            voice.serve(lines, str.encode, audio.append)
-        self.assertEqual(audio, [b"One", b"Two"])
-        self.assertEqual(states.getvalue().split(), [
-            "READY", "START", "DONE", "ERROR", "ERROR", "ERROR", "START", "DONE"
+            voice.serve(requests, render)
+        self.assertEqual(states.getvalue().splitlines(), [
+            "READY", "AUDIO UklGRnRlc3Q=", "ERROR", "ERROR", "ERROR", "AUDIO UklGRnRlc3Q="
         ])
+        self.assertEqual(render.call_args_list, [unittest.mock.call("One", "af_heart"),
+                                                unittest.mock.call("Three", "ef_dora")])
 
-    def test_playback_failure_does_not_print_text_or_stop_queue(self):
-        player = Mock(side_effect=[RuntimeError("test message"), None])
+    def test_synthesis_failure_does_not_print_text_or_stop_queue(self):
+        render = Mock(side_effect=[RuntimeError("private sentence"), b"audio"])
         states = io.StringIO()
+        requests = [json.dumps({"voice": "af_heart", "text": text}) for text in ("One", "Two")]
         with contextlib.redirect_stdout(states):
-            voice.serve([b"One", b"Two"], str.encode, player)
-        self.assertEqual(states.getvalue().split(), ["READY", "START", "ERROR", "START", "DONE"])
+            voice.serve(requests, render)
+        self.assertEqual(states.getvalue().splitlines(), ["READY", "ERROR", "AUDIO YXVkaW8="])
 
-    def test_cli_defaults_to_american_english_and_accepts_selection(self):
-        for args, selected in ((["models"], "af_heart"), (["models", "ef_dora"], "ef_dora"),
-                               (["models", "em_alex"], "em_alex"), (["models", "am_michael"], "am_michael"),
-                               (["models", "bf_emma"], "bf_emma")):
-            with patch.object(voice, "load") as load, patch.object(voice, "serve"):
+    def test_unicode_joiners_and_control_whitespace(self):
+        self.assertEqual(voice._text("  Hello\t\n family 👨‍👩‍👧‍👦  "), "Hello family 👨‍👩‍👧‍👦")
+        for text in ("", "x" * 351, "hidden\x00value", "hidden\u202evalue", None):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                voice._text(text)
+
+    def test_cli_default_is_english_and_folder_only_exits_after_warmup(self):
+        for args, selected in ((["models"], "af_heart"), (["models", "ef_dora"], "ef_dora")):
+            with patch.object(voice, "load") as load, patch.object(voice, "serve") as serve:
                 self.assertEqual(voice.main(args), 0)
                 load.assert_called_once_with(Path("models"), selected)
+                serve.assert_not_called()
+
+    def test_worker_warms_two_languages_then_serves_with_one_engine(self):
+        with patch.object(voice, "_engine") as context, patch.object(voice, "serve") as serve:
+            engine = context.return_value.__enter__.return_value
+            self.assertEqual(voice.main(["models", "--worker"]), 0)
+        context.assert_called_once_with(Path("models"))
+        self.assertEqual(engine.render.call_args_list,
+                         [unittest.mock.call("Hello.", "af_heart"), unittest.mock.call("Hola.", "ef_dora")])
+        self.assertEqual(serve.call_args.args[1], engine.render)
 
     def test_invalid_voice_ids_are_rejected_before_loading(self):
-        for selected in ("../af_heart", "af_heart.pt", "jf_alpha", "en", "AF_HEART", "a_f"):
+        for selected in ("../af_heart", "af_heart.pt", "jf_alpha", "bf_emma", "AF_HEART"):
             with self.subTest(selected=selected), self.assertRaisesRegex(ValueError, "voice ID"):
                 with voice.load(Path("unused"), selected):
                     self.fail("Invalid ID was accepted")
@@ -53,16 +71,32 @@ class LocalTests(unittest.TestCase):
     def test_missing_english_package_fails_without_spacy_download(self):
         spacy = SimpleNamespace(util=SimpleNamespace(is_package=Mock(return_value=False)),
                                 cli=SimpleNamespace(download=Mock()))
+        engine = voice._Engine.__new__(voice._Engine)
+        engine.pipelines = {}
+        with patch.dict("sys.modules", {"spacy": spacy}), \
+             self.assertRaisesRegex(ValueError, "en_core_web_sm.*automatic download is disabled"):
+            engine.pipeline("a")
+        with self.assertRaisesRegex(ValueError, "downloads are disabled"):
+            spacy.cli.download("model")
+        self.assertEqual(engine.pipelines, {})
+
+    def test_one_model_and_cached_pipelines(self):
+        kokoro = SimpleNamespace(KModel=Mock(), KPipeline=Mock())
+        spacy = SimpleNamespace(util=SimpleNamespace(is_package=Mock(return_value=True)),
+                                cli=SimpleNamespace(download=Mock()))
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
-            for name in ("config.json", "kokoro-v1_0.pth", "af_heart.pt"):
+            for name in ("config.json", "kokoro-v1_0.pth"):
                 (folder / name).touch()
-            with patch.dict("sys.modules", {"spacy": spacy}), \
-                 self.assertRaisesRegex(ValueError, "en_core_web_sm.*automatic download is disabled"):
-                with voice.load(folder):
-                    self.fail("Missing English model was accepted")
-        spacy.util.is_package.assert_called_once_with("en_core_web_sm")
-        spacy.cli.download.assert_not_called()
+            with patch.dict("sys.modules", {"kokoro": kokoro, "spacy": spacy}):
+                engine = voice._Engine(folder)
+                engine.pipeline("a")
+                engine.pipeline("e")
+                engine.pipeline("a")
+                engine.pipeline("e")
+        kokoro.KModel.assert_called_once()
+        self.assertEqual(kokoro.KPipeline.call_count, 2)
+        self.assertTrue(all(call.kwargs["model"] is engine.model for call in kokoro.KPipeline.call_args_list))
 
     def test_cli_initialization_failure_uses_error_protocol(self):
         states, errors = io.StringIO(), io.StringIO()

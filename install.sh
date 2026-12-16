@@ -17,8 +17,8 @@ trap 'rm -rf "$tmp"' EXIT
 echo 'Building the menu bar app…'
 bundle="$tmp/$name.app/Contents"
 mkdir -p "$bundle/MacOS" "$bundle/Resources"
-/usr/bin/swiftc -O -parse-as-library src/Panel.swift src/Position.swift -o "$bundle/MacOS/TalkToMe"
-cp src/voice.py src/instructions.txt "$bundle/Resources/"
+/usr/bin/swiftc -O -parse-as-library src/Panel.swift src/Position.swift src/Speech.swift src/Eleven.swift src/Background.swift -o "$bundle/MacOS/TalkToMe"
+cp src/voice.py src/send.py src/instructions.txt "$bundle/Resources/"
 cat > "$bundle/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
@@ -26,7 +26,7 @@ cat > "$bundle/Info.plist" <<PLIST
 <key>CFBundleIdentifier</key><string>io.github.mpayro.skydive-talk-to-me</string>
 <key>CFBundleExecutable</key><string>TalkToMe</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleVersion</key><string>3</string>
 <key>LSUIElement</key><true/>
 <key>LSMultipleInstancesProhibited</key><true/>
 </dict></plist>
@@ -67,6 +67,6 @@ fetch "$base/voices/ef_dora.pt" "$data/ef_dora.pt" d9d69b0f8a2b87a345f269d89639f
 
 echo 'Testing speech without playing audio…'
 env -i HOME="$HOME" PATH=/usr/bin:/bin LANG=en_US.UTF-8 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
-  "$python" -IB -W ignore "$bundle/Resources/voice.py" "$data" </dev/null | grep -qx READY
+  "$python" -IB -W ignore "$bundle/Resources/voice.py" "$data" --worker </dev/null | grep -qx READY
 mv "$tmp/$name.app" "$app"
 echo "Ready. Open $app, then click the speech bubble in the menu bar."

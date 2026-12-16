@@ -36,24 +36,38 @@ In ChatGPT for Mac, open **Settings → Integrations → Skydive → Custom inst
 
 Ask Skydive to **“Say hello and leave the bubble open.”** Hover over the bubble and click **×** to hide it.
 
-## Choose your voice
+## Control speech
 
-Open **Voice** in the menu bar bubble. Pick Heart or Michael for English, Dora or Alex for Spanish. Heart is the default. Your Mac remembers your choice. Ask Skydive to reply in the matching language.
+* **Stop now** clears the queue and cuts off playback. Click × or press Control+Option+Shift+Command+X. Use the same modifiers with **M** to mute or unmute until you quit. The menu works even if the two shortcuts are taken.
+* **Voice** defaults to automatic English or Spanish detection per sentence on your Mac. Pick a fixed voice for short, mixed or ambiguous phrases. Heart and Michael speak English, Dora and Alex speak Spanish.
+* **When to speak** remembers your preference. **Talk to me** reads everything. **Keep me posted** reads progress, results and requests for input. **Only when needed** reads requests for input. Skydive labels each sentence with `[update] ` or `[ask] ` when appropriate. The app removes labels before synthesis. A missing or incorrect label can silence or misclassify a sentence.
 
-We recommend [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M), included in the setup. After installation, speech works offline. Skydive types each sentence into the bubble using shortcuts. This independent app doesn’t capture your screen or read chat history.
+The default engine, [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M), stays loaded and works offline. The bubble briefly takes keyboard focus for entry, cancels an unfinished draft on focus loss and never moves the pointer. Skydive still controls its own actions. Avoid typing during entry. This independent app does not capture your screen or read chat history.
 
 <details>
-<summary>Use ElevenLabs or another voice engine</summary>
+<summary>Background input for local agents</summary>
 
-**ElevenLabs** is an optional, separate one-sentence reader. Stop Skydive and run this yourself in a private terminal from the repository folder.
+For agents that can pipe text directly to a process, enable **Allow local background input** in the menu. Send a single sentence on stdin from the repository, without opening a window. Example with synthetic text:
 
 ```sh
-/usr/bin/python3 -IB src/elevenlabs.py
+printf '%s\n' '[update] Your report is ready.' | /usr/bin/python3 -IB src/send.py
 ```
 
-Enter a sentence, confirm and type your API key at the hidden prompt. The script sends that sentence to [ElevenLabs](https://elevenlabs.io/docs/api-reference/text-to-speech/convert), plays the audio and exits. It doesn’t save your key. External providers may charge for speech.
+Use this path instead of the bubble shortcuts when the agent has background command execution. Pass text as data on stdin, never interpolate agent output into a shell command. Standard Skydive screen control may only support the bubble. This optional input does not use the keyboard, pointer or clipboard. Other processes running as your user can also submit speech while enabled. Delivery does not guarantee playback. The app ignores input while muted, editing or unavailable. Background input is local only and turns off when you connect ElevenLabs or quit.
 
-**Other voice engines** need an adapter. To use one with the bubble, replace `src/voice.py` in your own copy before building. The app passes the data folder and voice ID as arguments. Read one UTF-8 sentence per line from stdin. Flush `READY` after setup, `START` before playback and `DONE` after playback, or `ERROR` on failure, each on its own line. Exit on EOF. Get consent before sending text off the Mac.
+</details>
+
+<details>
+<summary>Optional cloud voice</summary>
+
+Pause Skydive first. Choose **Use ElevenLabs…**, enter your own key in the secure field and confirm. Until you disconnect or quit, accepted bubble sentences go to [ElevenLabs](https://elevenlabs.io/docs/api-reference/text-to-speech/convert) and may cost credits. The menu bar shows ElevenLabs while connected. The key stays in memory. Stop cancels pending playback but cannot retract an already sent request. Choose **Disconnect ElevenLabs** to return to local speech. The cloud voice is multilingual and ignores the local voice selector.
+
+</details>
+
+<details>
+<summary>Updating from an older build</summary>
+
+Quit the old app, move the previous app bundle aside and run the installer from the updated repository. Replace only the previous Talk to Me block in Skydive with **Copy Skydive Instructions**. Without the new tags, the two selective modes will skip ordinary replies. Reopen the app after restarting your Mac.
 
 </details>
 
@@ -64,6 +78,8 @@ Enter a sentence, confirm and type your API key at the hidden prompt. The script
 /usr/bin/python3 -B -m unittest discover -s tests
 d=$(mktemp -d) && swiftc -parse-as-library src/Position.swift tests/PositionTests.swift -o "$d/test" &&
 "$d/test"
+swiftc -parse-as-library src/Speech.swift tests/SpeechTests.swift -o "$d/speech" && "$d/speech"
+swiftc -D TESTING -parse-as-library src/*.swift tests/PlaybackTests.swift -o "$d/play" && "$d/play"
 ```
 
 Quit the app from the menu bar. Move `~/Applications/Skydive Talk to Me.app` and `~/Library/Application Support/Skydive Talk to Me` to Trash. Remove only the voice instructions you added to Skydive.
