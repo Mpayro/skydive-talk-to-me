@@ -363,8 +363,10 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate, AVAudi
     field.focusRingType = .none
     field.isEditable = true
     field.isSelectable = true
-    field.usesSingleLineMode = true
-    field.cell?.isScrollable = true
+    field.usesSingleLineMode = false
+    field.cell?.isScrollable = false
+    field.cell?.wraps = true
+    field.lineBreakMode = .byWordWrapping
     field.delegate = self
     field.target = self
     field.action = #selector(speak)
@@ -408,33 +410,57 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate, AVAudi
     }
   }
 
+  func controlTextDidChange(_ notification: Notification) {
+    guard editing, notification.object as? NSTextField === field else { return }
+    arrange()
+  }
+
   func arrange(on destination: NSScreen? = nil, at pointer: CGPoint? = nil) {
     let visible = !last.stringValue.isEmpty
-    let natural = ceil(
-      (last.stringValue as NSString).size(withAttributes: [.font: last.font!]).width)
-    let inner = min(400, max(editing ? 260 : 20, natural + 11))
+    let draft = editing ? (field.currentEditor()?.string ?? field.stringValue) : ""
+    let font = last.font!
+    let natural = max((last.stringValue as NSString).size(withAttributes: [.font: font]).width,
+                      (draft as NSString).size(withAttributes: [.font: font]).width)
+    let area = (destination ?? panel.screen ?? NSScreen.main)?.visibleFrame
+    let maxInner = min(400, (area?.width ?? 430) - 30)
+    let inner = min(maxInner, max(editing ? 120 : 20, ceil(natural) + 11))
     let width = inner + 30
-    let editorHeight: CGFloat = editing && visible ? 42 : 0
+    let bounds = NSRect(x: 0, y: 0, width: inner, height: 2000)
+    var draftHeight: CGFloat = 25
+    if editing, !draft.isEmpty, let editor = field.currentEditor() as? NSTextView,
+       let layout = editor.layoutManager, let container = editor.textContainer {
+      // The cell can still contain the old text until Return. Measure the active editor.
+      field.setFrameSize(NSSize(width: inner, height: field.frame.height))
+      layout.ensureLayout(for: container)
+      let used = max(layout.usedRect(for: container).maxY, layout.extraLineFragmentRect.maxY)
+      draftHeight = min(2000, max(25, ceil(used) + 2))
+    }
     last.preferredMaxLayoutWidth = inner
     let measured = ceil(
-      last.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: inner, height: 2000)).height ?? 24)
-    let height: CGFloat = visible ? max(24, measured) : 24
+      last.cell?.cellSize(forBounds: bounds).height ?? 24)
+    let available = (area?.height ?? 2030) - 30
+    let gap: CGFloat = editing && visible ? 17 : 0
+    draftHeight = min(draftHeight, available - gap - (visible ? 24 : 0))
+    let editorHeight: CGFloat = editing && visible ? draftHeight + gap : 0
+    let height = visible ? min(max(24, measured), available - editorHeight) : draftHeight
     let size = CGSize(width: width, height: height + editorHeight + 30)
     var origin = CGPoint(x: panel.frame.midX - width / 2, y: panel.frame.minY)
     if let screen = destination, let point = pointer {
       origin = BubblePosition.open(at: point, in: screen.visibleFrame, size: size)
     } else if let screen = panel.screen {
+      // Grow right and down from the current position, including after a drag.
+      if editing { origin = CGPoint(x: panel.frame.minX, y: panel.frame.maxY - size.height) }
       origin = BubblePosition.clamp(origin, to: screen.visibleFrame, size: size)
     }
     let frame = CGRect(origin: origin, size: size)
     if panel.frame != frame { panel.setFrame(frame, display: false, animate: false) }
-    field.frame = NSRect(x: 0, y: 0, width: inner, height: 25)
+    field.frame = NSRect(x: 0, y: 0, width: inner, height: draftHeight)
     if editing { alignEditor() }
     field.isHidden = !editing
     last.frame = NSRect(x: 15, y: 15 + editorHeight, width: inner, height: height)
     last.isHidden = !visible
     divider.isHidden = !visible || !editing
-    divider.frame = NSRect(x: 15, y: 47, width: inner, height: 1)
+    divider.frame = NSRect(x: 15, y: draftHeight + 22, width: inner, height: 1)
     if let bubble = panel.contentView as? Bubble {
       bubble.isEditing = editing
       bubble.cross.setFrameOrigin(NSPoint(x: width - 24, y: size.height - 24))
@@ -446,7 +472,7 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate, AVAudi
 
   func alignEditor() {
     let frame = panel.frame
-    let child = NSRect(x: frame.minX + 15, y: frame.minY + 15, width: frame.width - 30, height: 25)
+    let child = NSRect(x: frame.minX + 15, y: frame.minY + 15, width: frame.width - 30, height: field.frame.height)
     if child != editorPanel.frame { editorPanel.setFrame(child, display: true, animate: false) }
   }
 
