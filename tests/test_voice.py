@@ -41,6 +41,12 @@ class LocalTests(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 voice._text(text)
 
+    def test_opening_silence_is_trimmed_without_touching_the_voice(self):
+        self.assertEqual(voice._lead([0.001] * 6000 + [0.2, -0.4]), 4800)
+        self.assertEqual(voice._lead([0.0] * 6000 + [-0.2]), 4800)
+        for untouched in ([], [0.0] * 5000, [0.5] * 10, [0.0] * 1000 + [0.5]):
+            self.assertEqual(voice._lead(untouched), 0)
+
     def test_cli_default_is_english_and_folder_only_exits_after_warmup(self):
         for args, selected in ((["models"], "af_heart"), (["models", "ef_dora"], "ef_dora")):
             with patch.object(voice, "load") as load, patch.object(voice, "serve") as serve:

@@ -48,6 +48,12 @@ def _voice(folder, voice_id):
     return path
 
 
+def _lead(samples):
+    """Index that skips the model's opening silence but keeps 50 ms for soft onsets."""
+    onset = next((i for i, sample in enumerate(samples) if abs(sample) > 0.003), 0)
+    return max(0, onset - 1200)
+
+
 def _no_download(*args, **kwargs):
     raise ValueError("Automatic model downloads are disabled")
 
@@ -91,7 +97,8 @@ class _Engine:
                           format="WAV", subtype="PCM_16") as out:
             for _, _, audio in pipeline(text, voice=str(voice)):
                 if audio is not None:
-                    out.write(audio.detach().cpu().numpy())
+                    samples = audio.detach().cpu().numpy()
+                    out.write(samples[_lead(samples):] if out.tell() == 0 else samples)
             if out.tell() == 0:
                 raise ValueError("Empty audio")
         return buffer.getvalue()

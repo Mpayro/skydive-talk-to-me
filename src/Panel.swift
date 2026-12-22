@@ -90,7 +90,29 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate, AVAudi
   let field = NSTextField()
   let last = NSTextField(wrappingLabelWithString: "")
   let divider = NSBox()
-  var queue = [String]()
+  var queue = [String]() {
+    didSet {
+      // App Nap must not slow down speech while no window is visible.
+      if queue.isEmpty {
+        if let activity { ProcessInfo.processInfo.endActivity(activity) }
+        activity = nil
+      } else if activity == nil {
+        activity = ProcessInfo.processInfo.beginActivity(
+          options: .userInitiatedAllowingIdleSystemSleep, reason: "Speaking")
+      }
+    }
+  }
+  private var activity: NSObjectProtocol?
+  struct Clip {
+    let text: String
+    let voice: String
+    let last: Bool
+    var audio: AVAudioPlayer?
+    var failed = false
+    var waiting: Bool { audio == nil && !failed }
+  }
+  /// The queued sentences as audio pieces, in order. The first one is playing or next to play.
+  var clips = [Clip]()
   var editing = false
 
   let panel = SpeakerPanel(
@@ -110,6 +132,19 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate, AVAudi
   var player: AVAudioPlayer?
   var ticket = 0
   var localTicket: Int?
+  var cloudTicket: Int?
+  var requests = 0
+  var restarts = 0
+  var renderLimit = 60.0
+  var loadLimit = 180.0
+  var begin: (AVAudioPlayer) -> Bool = { $0.play() }
+  lazy var command: (url: URL, arguments: [String])? = {
+    guard let bridge = Bundle.main.url(forResource: "voice", withExtension: "py") else { return nil }
+    let support = FileManager.default.homeDirectoryForCurrentUser
+      .appendingPathComponent("Library/Application Support/Skydive Talk to Me")
+    return (support.appendingPathComponent(".venv/bin/python"),
+            ["-I", "-B", "-u", bridge.path, support.path, "--worker"])
+  }()
   var muted = false
   var configuring = false
   var mode = Mode(rawValue: UserDefaults.standard.integer(forKey: "mode")) ?? .always
@@ -187,7 +222,8 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate, AVAudi
   var idleStatus: String {
     if muted { return "Muted" }
     if cloudKey != nil { return "ElevenLabs connected" }
-    return ready ? "Ready" : "Local voice unavailable"
+    if ready { return "Ready" }
+    return engine?.isRunning == true ? "Loading voice…" : "Local voice unavailable"
   }
 
   @objc func toggleMute() {
@@ -201,6 +237,7 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate, AVAudi
     player?.stop()
     player = nil
     cloud.cancel()
+    clips.removeAll()
     queue.removeAll()
     hideBubble()
     update(idleStatus)
@@ -237,7 +274,10 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate, AVAudi
     voiceID = id
     UserDefaults.standard.set(id, forKey: "voice")
     refreshVoices()
-    if engine?.isRunning != true { launch() }
+    if engine?.isRunning != true {
+      restarts = 0
+      launch()
+    }
   }
 
   @objc func copyInstructions() {
@@ -602,48 +642,90 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate, AVAudi
     guard ready || cloudKey != nil else { update("Local voice not ready"); return false }
     guard queue.count < 8 else { update("Wait for the queue to clear"); return false }
     queue.append(text)
-    if queue.count == 1 { pump() }
+    // The cloud always receives the whole sentence in one request.
+    let parts = cloudKey == nil ? speechParts(text) : [text]
+    let voice = cloudKey == nil ? localVoice(voiceID, text: text) : ""
+    for (index, part) in parts.enumerated() {
+      clips.append(Clip(text: part, voice: voice, last: index == parts.count - 1))
+    }
+    pump()
     return !queue.isEmpty
   }
 
+  /// Plays the first clip once it has audio and requests the next missing one. Safe to call at any time.
   func pump() {
-    guard let text = queue.first else {
+    guard let head = clips.first else {
       if closeWhenDone && !editing { hideBubble() }
       update(idleStatus)
       return
     }
-    update("Preparing…")
+    if player == nil {
+      if head.failed { failSpeech(); return }
+      if let audio = head.audio {
+        guard play(audio) else { return }
+      } else {
+        update("Preparing…")
+      }
+    }
     let current = ticket
     if let key = cloudKey {
-      cloud.request(text, key: key) { [weak self] audio in
+      // Never request ahead: Stop must not spend credits or send text that was not due yet.
+      guard player == nil, cloudTicket != current else { return }
+      cloudTicket = current
+      cloud.request(head.text, key: key) { [weak self] audio in
         guard let self, self.ticket == current else { return }
-        self.play(audio)
+        self.cloudTicket = nil
+        self.deliver(audio)
       }
     } else {
       // A canceled local render may still be finishing. Drain it before the next request.
       guard localTicket == nil else { return }
-      guard ready, let input, engine?.isRunning == true else { failSpeech(); return }
+      guard let engine, let input else { failSpeech(); return }
+      // Loading, or its exit is about to be handled. Both call pump again or clear the queue.
+      guard ready, engine.isRunning else { return }
+      // Render one clip ahead of playback to avoid gaps.
+      guard let next = clips.prefix(2).first(where: { $0.waiting }) else { return }
+      localTicket = current
+      requests &+= 1
+      let sent = requests
       do {
-        let payload = ["voice": localVoice(voiceID, text: text), "text": text]
-        var data = try JSONSerialization.data(withJSONObject: payload)
+        var data = try JSONSerialization.data(withJSONObject: ["voice": next.voice, "text": next.text])
         data.append(10)
         try input.write(contentsOf: data)
-        localTicket = current
-      } catch { failSpeech() }
+      } catch {
+        killEngine(engine)
+        return
+      }
+      DispatchQueue.main.asyncAfter(deadline: .now() + renderLimit) { [weak self] in
+        guard let self, self.engine === engine, self.localTicket != nil, self.requests == sent else { return }
+        self.killEngine(engine)
+      }
     }
   }
 
-  func play(_ data: Data?) {
-    guard let text = queue.first, !muted else { return }
-    guard let data, let audio = try? AVAudioPlayer(data: data) else { failSpeech(); return }
-    audio.delegate = self
+  /// Requests run one at a time and in order, so a reply always belongs to the first waiting clip.
+  func deliver(_ data: Data?) {
+    guard let index = clips.firstIndex(where: { $0.waiting }) else { return }
+    if let data, let audio = try? AVAudioPlayer(data: data) {
+      audio.delegate = self
+      if index > 0 { audio.prepareToPlay() }
+      clips[index].audio = audio
+    } else {
+      // Reported when playback reaches it, without cutting off the current sentence.
+      clips[index].failed = true
+    }
+    pump()
+  }
+
+  func play(_ audio: AVAudioPlayer) -> Bool {
     player = audio
-    guard audio.play() else { failSpeech(); return }
-    if !hiddenByUser && panel.isVisible {
+    guard begin(audio) else { failSpeech(); return false }
+    if !hiddenByUser && panel.isVisible, let text = queue.first {
       last.stringValue = text
       arrange()
     }
     update("Speaking…")
+    return true
   }
 
   func failSpeech() {
@@ -655,7 +737,7 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate, AVAudi
     guard player === audio else { return }
     guard ok else { failSpeech(); return }
     player = nil
-    queue.removeFirst()
+    if clips.removeFirst().last { queue.removeFirst() }
     pump()
   }
 
@@ -673,9 +755,38 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate, AVAudi
       accessibilityDescription: "Voice bubble")
   }
 
+  /// Works on a hung worker too. The termination handler decides what happens next.
+  func killEngine(_ process: Process) {
+    if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+  }
+
+  func engineFailed(_ message: String) {
+    ready = false
+    localTicket = nil
+    guard cloudKey == nil else { return }
+    stopNow()
+    update(message)
+  }
+
+  func engineStopped() {
+    // Restart once and render the interrupted clip again. Successful audio renews the attempt,
+    // so a sentence that always crashes the worker cannot loop.
+    guard ready, restarts == 0 else {
+      engineFailed("Speech engine stopped. Select a voice to retry.")
+      return
+    }
+    ready = false
+    localTicket = nil
+    restarts += 1
+    launch()
+  }
+
   func launch() {
-    guard let bridge = Bundle.main.url(forResource: "voice", withExtension: "py") else {
-      update("Speech engine missing")
+    // A manual retry can beat the previous worker's termination callback.
+    ready = false
+    localTicket = nil
+    guard let command else {
+      engineFailed("Speech engine missing")
       return
     }
     generation += 1
@@ -683,10 +794,9 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate, AVAudi
     let p = Process()
     let stdin = Pipe()
     let stdout = Pipe()
-    let support = FileManager.default.homeDirectoryForCurrentUser
-      .appendingPathComponent("Library/Application Support/Skydive Talk to Me")
-    p.executableURL = support.appendingPathComponent(".venv/bin/python")
-    p.arguments = ["-I", "-B", "-u", bridge.path, support.path, "--worker"]
+    p.executableURL = command.url
+    p.arguments = command.arguments
+    p.qualityOfService = .userInitiated
     p.standardInput = stdin
     p.standardOutput = stdout
     p.standardError = FileHandle.nullDevice
@@ -700,52 +810,60 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate, AVAudi
     p.terminationHandler = { _ in
       DispatchQueue.main.async { [weak self] in
         guard self?.generation == session else { return }
-        self?.ready = false
-        self?.localTicket = nil
-        if self?.cloudKey == nil {
-          self?.stopNow()
-          self?.update("Speech engine stopped. Select a voice to retry.")
-        }
+        self?.engineStopped()
       }
     }
-    do { try p.run(); update("Loading voice…") } catch {
-      update("Could not start the speech engine")
+    do { try p.run() } catch {
+      engineFailed("Could not start the speech engine")
       return
     }
+    if cloudKey == nil && player == nil { update("Loading voice…") }
+    DispatchQueue.main.asyncAfter(deadline: .now() + loadLimit) { [weak self] in
+      guard let self, self.generation == session, !self.ready else { return }
+      self.killEngine(p)
+    }
     DispatchQueue.global(qos: .userInitiated).async {
-      var buffer = Data()
+      var buffer = LineBuffer()
       let pipe = stdout.fileHandleForReading
       while true {
         let block = pipe.availableData
         if block.isEmpty { break }
-        buffer.append(block)
-        if buffer.count > 32 * 1024 * 1024 { p.terminate(); return }
-        while let end = buffer.firstIndex(of: 10) {
-          let line = String(decoding: buffer[..<end], as: UTF8.self)
-          buffer.removeSubrange(...end)
+        guard let lines = buffer.append(block) else {
+          DispatchQueue.main.async { [weak self] in self?.killEngine(p) }
+          return
+        }
+        for line in lines {
+          let reply = Reply(line) // Decode audio away from the main thread.
           DispatchQueue.main.async { [weak self] in
             guard self?.generation == session else { return }
-            self?.receive(line)
+            self?.receive(reply)
           }
         }
       }
     }
   }
-  func receive(_ line: String) {
-    if line == "READY" {
+  func receive(_ reply: Reply) {
+    if case .ready = reply {
+      // Process exit and the final pipe read can reach the main queue in either order.
+      guard engine?.isRunning == true else { return }
       ready = true
-      if cloudKey == nil { update(idleStatus) }
+      guard cloudKey == nil else { return }
+      if clips.isEmpty { update(idleStatus) } else { pump() }
       return
     }
     guard let sent = localTicket else { return }
     localTicket = nil
-    guard cloudKey == nil else { return }
-    if sent != ticket {
-      if !queue.isEmpty { pump() }
-      return
+    var data: Data?
+    if case .audio(let audio) = reply {
+      data = audio
+      restarts = 0
     }
-    guard line.hasPrefix("AUDIO ") else { failSpeech(); return }
-    play(Data(base64Encoded: String(line.dropFirst(6))))
+    guard cloudKey == nil else { return }
+    if sent == ticket {
+      deliver(data)
+    } else if !clips.isEmpty {
+      pump()
+    }
   }
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
   {
@@ -757,6 +875,8 @@ final class Reader: NSObject, NSApplicationDelegate, NSTextFieldDelegate, AVAudi
     background.stop()
     stopNow()
     cloudKey = nil
+    // An idle worker exits when its input closes. A busy or hung one must not outlive the app.
+    if let engine, localTicket != nil || !ready { killEngine(engine) }
     try? input?.close()
   }
   @objc func quit() { NSApp.terminate(nil) }

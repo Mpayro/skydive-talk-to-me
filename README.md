@@ -24,7 +24,7 @@ cd skydive-talk-to-me &&
 open "$HOME/Applications/Skydive Talk to Me.app"
 ```
 
-The installer builds the app and downloads the speech engine and voices. After restarting your Mac, reopen the app from your user Applications folder.
+Quit the app before rerunning the same installer. It compares the saved source fingerprint and reuses verified downloads. If an interrupted installation leaves a lock, first check that the installer has exited, then remove only the empty lock directory named in the error. The first run builds the app and downloads the speech engine and voices. After restarting your Mac, reopen the app from your user Applications folder.
 
 </details>
 
@@ -41,6 +41,8 @@ Ask Skydive to **“Say hello and leave the bubble open.”** Hover over the bub
 * **Stop now** clears the queue and cuts off playback. Click × or press Control+Option+Shift+Command+X. Use the same modifiers with **M** to mute or unmute until you quit. The menu works even if the two shortcuts are taken.
 * **Voice** defaults to automatic English or Spanish detection per sentence on your Mac. Pick a fixed voice for short, mixed or ambiguous phrases. Heart and Michael speak English, Dora and Alex speak Spanish.
 * **When to speak** remembers your preference. **Talk to me** reads everything. **Keep me posted** reads progress, results and requests for input. **Only when needed** reads requests for input. Skydive labels each sentence with `[update] ` or `[ask] ` when appropriate. The app removes labels before synthesis. A missing or incorrect label can silence or misclassify a sentence.
+
+For local speech, the app prepares the next sentence while the first plays. It retries once if the voice process stalls or stops. If the menu reports a stopped engine, choose a voice to reload it.
 
 The default engine, [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M), stays loaded and works offline. The bubble briefly takes keyboard focus for entry, cancels an unfinished draft on focus loss and never moves the pointer. Skydive still controls its own actions. Avoid typing during entry. This independent app does not capture your screen or read chat history.
 
@@ -76,6 +78,7 @@ Quit the old app, move the previous app bundle aside and run the installer from 
 
 ```sh
 /usr/bin/python3 -B -m unittest discover -s tests
+bash tests/test_install.sh
 d=$(mktemp -d) && swiftc -parse-as-library src/Position.swift tests/PositionTests.swift -o "$d/test" &&
 "$d/test"
 swiftc -parse-as-library src/Speech.swift tests/SpeechTests.swift -o "$d/speech" && "$d/speech"
