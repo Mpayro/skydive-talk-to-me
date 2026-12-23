@@ -13,7 +13,7 @@ xcode-select -p >/dev/null 2>&1 || fail 'Run xcode-select --install, finish setu
 # A matching installed bundle can be reused in place.
 swift_sources=(src/Panel.swift src/Position.swift src/Speech.swift src/Eleven.swift src/Background.swift)
 resources=(src/voice.py src/send.py src/instructions.txt)
-fingerprint=$( { echo 'bundle-version=3'; shasum -a 256 "${swift_sources[@]}" "${resources[@]}"; } | shasum -a 256)
+fingerprint=$( { echo 'bundle-version=4'; shasum -a 256 "${swift_sources[@]}" "${resources[@]}"; } | shasum -a 256)
 mkdir -p "$HOME/Applications" "$data"
 lock="$data/.install-lock"
 mkdir "$lock" 2>/dev/null || fail "An installation is in progress. If none is running, remove $lock and retry."
@@ -55,12 +55,16 @@ else
 <key>CFBundleIdentifier</key><string>io.github.mpayro.skydive-talk-to-me</string>
 <key>CFBundleExecutable</key><string>TalkToMe</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleVersion</key><string>4</string>
 <key>LSUIElement</key><true/>
 <key>LSMultipleInstancesProhibited</key><true/>
 </dict></plist>
 PLIST
+  # Seal the complete local app, including its scripts, after all resources exist.
+  /usr/bin/codesign --force --sign - --timestamp=none "${bundle%/Contents}"
 fi
+/usr/bin/codesign --verify --strict "${bundle%/Contents}" ||
+  fail "App verification failed. Move the app aside and run the installer again."
 
 # Verify the bootstrap executable, language pack, model and voices.
 tmp=$(mktemp -d "$data/.install.XXXXXXXX")

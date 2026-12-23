@@ -8,7 +8,7 @@ export HOME="$fixture/home"
 mkdir -p "$HOME" "$fixture/bin" "$fixture/repo"
 cp -R "$repo/src" "$fixture/repo/"
 digest=$(printf fixture | shasum -a 256 | cut -d ' ' -f 1)
-sed -E "s/[[:xdigit:]]{64}/$digest/g; s@/usr/bin/swiftc@$fixture/bin/swiftc@g" \
+sed -E "s/[[:xdigit:]]{64}/$digest/g; s@/usr/bin/(swiftc|codesign)@$fixture/bin/\\1@g" \
   "$repo/install.sh" > "$fixture/repo/install.sh"
 export PATH="$fixture/bin:/usr/bin:/bin"
 cat > "$fixture/bin/uname" <<'EOF'
@@ -25,6 +25,17 @@ echo build >> "$HOME/log"
 while [[ "$1" != -o ]]; do shift; done
 printf executable > "$2"
 chmod +x "$2"
+EOF
+cat > "$fixture/bin/codesign" <<'EOF'
+#!/bin/bash
+set -eu
+app="${@: -1}"
+[[ -f "$app/Contents/Info.plist" && -f "$app/Contents/Resources/install-fingerprint" ]]
+case "$1" in
+  --force) touch "$app/signed" ;;
+  --verify) [[ -e "$app/signed" && ! -e "$HOME/verify-fail" ]] ;;
+  *) exit 1 ;;
+esac
 EOF
 cat > "$fixture/bin/curl" <<'EOF'
 #!/bin/bash
@@ -57,6 +68,10 @@ run() { /bin/bash "$fixture/repo/install.sh"; }
 app="$HOME/Applications/Skydive Talk to Me.app"
 data="$HOME/Library/Application Support/Skydive Talk to Me"
 
+touch "$HOME/verify-fail"
+if run; then echo 'Expected bundle verification to fail' >&2; exit 1; fi
+[[ ! -e "$app" && ! -e "$data/.install-lock" && ! -e "$data/.venv" ]]
+rm "$HOME/verify-fail"
 touch "$HOME/network-fail"
 if run; then echo 'Expected a failed download' >&2; exit 1; fi
 [[ ! -e "$app" && ! -e "$data/.venv" && ! -e "$data/.install-lock" ]]
@@ -70,6 +85,10 @@ run
 [[ -x "$app/Contents/MacOS/TalkToMe" && -x "$data/.venv/bin/python" ]]
 printf settings > "$data/settings"
 cp "$HOME/log" "$HOME/log.before"
+mv "$app/signed" "$HOME/signed"
+if run; then echo 'Expected invalid existing app to be rejected' >&2; exit 1; fi
+[[ ! -e "$app/signed" && -x "$app/Contents/MacOS/TalkToMe" ]]
+mv "$HOME/signed" "$app/signed"
 touch "$HOME/network-fail"
 cat > "$fixture/bin/ps" <<'EOF'
 #!/bin/bash
